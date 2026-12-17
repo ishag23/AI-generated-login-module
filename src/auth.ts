@@ -41,6 +41,9 @@ const SCRYPT_PARAMS = { N: 2 ** 15, r: 8, p: 1 } as const;
 const SALT_BYTES = 16;
 const KEY_BYTES = 64;
 const LEGACY_SHA256 = /^[0-9a-f]{64}$/i;
+const DUMMY_SALT = randomBytes(SALT_BYTES);
+// One message for "no such account" and "wrong password".
+const BAD_CREDENTIALS = 'Invalid email or password';
 
 interface ScryptParams {
   N: number;
@@ -58,6 +61,11 @@ function deriveKey(secret: string, salt: Buffer, keyLength: number, params: Scry
   return new Promise((resolve, reject) => {
     scrypt(secret, salt, keyLength, { ...params, maxmem }, (err, key) => (err ? reject(err) : resolve(key)));
   });
+}
+
+/** Do the work of one scrypt check, so that failing fast doesn't reveal anything about the account. */
+async function spendHashTime(password: string): Promise<void> {
+  await deriveKey(password, DUMMY_SALT, KEY_BYTES, SCRYPT_PARAMS);
 }
 
 async function encodeScrypt(prefix: 'scrypt' | 'scrypt-sha256', secret: string): Promise<string> {
@@ -112,16 +120,23 @@ export async function verifyPassword(
   password: string,
   stored: unknown,
 ): Promise<{ ok: boolean; needsRehash: boolean }> {
-  if (typeof stored !== 'string') return { ok: false, needsRehash: false };
+  if (typeof stored !== 'string') {
+    await spendHashTime(password);
+    return { ok: false, needsRehash: false };
+  }
 
   if (LEGACY_SHA256.test(stored)) {
     const expected = Buffer.from(stored, 'hex');
     const actual = createHash('sha256').update(password, 'utf8').digest();
-    return { ok: timingSafeEqual(actual, expected), needsRehash: true };
+    const ok = timingSafeEqual(actual, expected);
+    // A successful legacy login pays the scrypt cost when the hash is upgraded.
+    if (!ok) await spendHashTime(password);
+    return { ok, needsRehash: true };
   }
 
   const parsed = parseScrypt(stored);
   if (!parsed || (parsed.prefix !== 'scrypt' && parsed.prefix !== 'scrypt-sha256')) {
+    await spendHashTime(password);
     return { ok: false, needsRehash: false };
   }
   const secret = parsed.prefix === 'scrypt-sha256' ? sha256Hex(password) : password;
@@ -187,7 +202,8 @@ export class AuthService {
 
     const candidates = await this.findByEmail(address);
     if (candidates.length === 0) {
-      throw new AuthError('No account found for this email');
+      await spendHashTime(password);
+      throw new AuthError(BAD_CREDENTIALS);
     }
 
     for (const user of candidates) {
@@ -198,7 +214,7 @@ export class AuthService {
       }
       return { id: Number(user.id), email: String(user.email) };
     }
-    throw new AuthError('Incorrect password');
+    throw new AuthError(BAD_CREDENTIALS);
   }
 
   /**

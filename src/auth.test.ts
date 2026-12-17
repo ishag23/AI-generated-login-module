@@ -72,7 +72,7 @@ describe('SQL injection', () => {
     `nobody@example.com' OR email LIKE '%`,
   ])('treats %s as plain data on login', async (payload) => {
     await auth.signup('victim@example.com', 'victim-password');
-    await expect(auth.login(payload, 'victim-password')).rejects.toThrow('No account found');
+    await expect(auth.login(payload, 'victim-password')).rejects.toThrow('Invalid email or password');
     expect(db.users).toHaveLength(1);
   });
 
@@ -129,7 +129,7 @@ describe('password hashing', () => {
 
   it('rejects a wrong password against a scrypt hash', async () => {
     await auth.signup('ana@example.com', 'secret123');
-    await expect(auth.login('ana@example.com', 'secret124')).rejects.toThrow('Incorrect password');
+    await expect(auth.login('ana@example.com', 'secret124')).rejects.toThrow('Invalid email or password');
   });
 
   describe('existing users with legacy sha256 hashes', () => {
@@ -157,15 +157,15 @@ describe('password hashing', () => {
     });
 
     it('rejects a wrong password and leaves the legacy hash untouched', async () => {
-      await expect(auth.login('legacy@example.com', 'wrong')).rejects.toThrow('Incorrect password');
+      await expect(auth.login('legacy@example.com', 'wrong')).rejects.toThrow('Invalid email or password');
       expect(db.users.find((u) => u.id === 100)!.password_hash).toBe(sha256('old-password'));
       // Also for the real-looking production rows.
-      await expect(auth.login('jon.silva@example.com', 'guess')).rejects.toThrow('Incorrect password');
+      await expect(auth.login('jon.silva@example.com', 'guess')).rejects.toThrow('Invalid email or password');
       expect(db.users[0].password_hash).toBe(fixtures[0].password_hash);
     });
 
     it('rejects logging in with the stored hash itself as the password', async () => {
-      await expect(auth.login('legacy@example.com', sha256('old-password'))).rejects.toThrow('Incorrect password');
+      await expect(auth.login('legacy@example.com', sha256('old-password'))).rejects.toThrow('Invalid email or password');
     });
 
     it('still logs the user in if the upgrade write fails', async () => {
@@ -203,8 +203,8 @@ describe('password hashing', () => {
     it('rejects a wrong password, and the old sha256 value itself, against a wrapped hash', async () => {
       const legacy = sha256('old-password');
       db.seed([{ id: 7, email: 'wrapped@example.com', password_hash: await wrapLegacyHash(legacy) }]);
-      await expect(auth.login('wrapped@example.com', 'wrong')).rejects.toThrow('Incorrect password');
-      await expect(auth.login('wrapped@example.com', legacy)).rejects.toThrow('Incorrect password');
+      await expect(auth.login('wrapped@example.com', 'wrong')).rejects.toThrow('Invalid email or password');
+      await expect(auth.login('wrapped@example.com', legacy)).rejects.toThrow('Invalid email or password');
     });
 
     it('can wrap every fixture row', async () => {
@@ -223,7 +223,7 @@ describe('password hashing', () => {
     ['scrypt$32768$8$1$$'],
   ])('rejects login against an unusable stored hash %s without throwing a non-AuthError', async (stored) => {
     db.seed([{ id: 9, email: 'odd@example.com', password_hash: stored as string }]);
-    await expect(auth.login('odd@example.com', 'anything')).rejects.toThrow('Incorrect password');
+    await expect(auth.login('odd@example.com', 'anything')).rejects.toThrow('Invalid email or password');
   });
 
   it('verifyPassword flags only outdated formats for rehash', async () => {
