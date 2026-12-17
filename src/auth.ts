@@ -1,4 +1,5 @@
 import { createHash, randomBytes, scrypt, timingSafeEqual } from 'node:crypto';
+import { type LoginThrottle, MemoryLoginThrottle } from './login-throttle';
 
 export type Row = Record<string, unknown>;
 
@@ -19,6 +20,14 @@ export class AuthError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'AuthError';
+  }
+}
+
+/** Too many login attempts for one address. HTTP layers should answer 429. */
+export class TooManyAttemptsError extends AuthError {
+  constructor() {
+    super('Too many attempts. Try again later.');
+    this.name = 'TooManyAttemptsError';
   }
 }
 
@@ -164,6 +173,9 @@ export class AuthService {
   constructor(
     private readonly db: Database,
     private readonly logger: Logger = console,
+    // The default lives as long as this instance: create one AuthService per process,
+    // or pass in a shared throttle.
+    private readonly throttle: LoginThrottle = new MemoryLoginThrottle(),
   ) {}
 
   /**
@@ -225,6 +237,11 @@ export class AuthService {
       throw new AuthError(BAD_CREDENTIALS);
     }
 
+    const throttleKey = address.toLowerCase();
+    if (!(await this.throttle.attempt(throttleKey))) {
+      throw new TooManyAttemptsError();
+    }
+
     const candidates = await this.findByEmail(address);
     if (candidates.length === 0) {
       await spendHashTime(password);
@@ -237,9 +254,22 @@ export class AuthService {
       if (needsRehash) {
         await this.upgradeHash(user, password);
       }
+      // With case-variant duplicates, one owner's success must not reset the count for another's account.
+      if (candidates.length === 1) {
+        await this.clearAttempts(throttleKey);
+      }
       return { id: Number(user.id), email: String(user.email) };
     }
     throw new AuthError(BAD_CREDENTIALS);
+  }
+
+  /** A throttle outage must not fail a login that has already been verified. */
+  private async clearAttempts(key: string): Promise<void> {
+    try {
+      await this.throttle.reset(key);
+    } catch (err) {
+      this.logger.warn('Could not reset the login attempt count', err);
+    }
   }
 
   /**
