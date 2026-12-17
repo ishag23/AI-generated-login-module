@@ -113,13 +113,17 @@ export function hashPassword(password: string): Promise<string> {
   return encodeScrypt('scrypt', normalisePassword(password));
 }
 
+export function isLegacyHash(stored: string): boolean {
+  return LEGACY_SHA256.test(stored);
+}
+
 /**
  * Wrap an existing unsalted sha256 hex hash in scrypt, without knowing the password.
  * Intended for a one-off migration over the users table so legacy hashes are
  * protected even for users who never log in again.
  */
 export function wrapLegacyHash(legacySha256Hex: string): Promise<string> {
-  if (!LEGACY_SHA256.test(legacySha256Hex)) {
+  if (!isLegacyHash(legacySha256Hex)) {
     throw new Error('Not a legacy sha256 hex hash');
   }
   return encodeScrypt('scrypt-sha256', legacySha256Hex.toLowerCase());

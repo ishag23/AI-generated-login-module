@@ -12,7 +12,8 @@ interface UserRecord {
  * shapes used by the auth module:
  *   SELECT <cols> FROM users WHERE lower(email) = lower($n) ORDER BY (email = $n) DESC, id LIMIT n
  *   INSERT INTO users (<cols>) VALUES ($n, ...) RETURNING <cols>
- *   UPDATE users SET password_hash = $n WHERE id = $n [AND password_hash = $n]
+ *   UPDATE users SET password_hash = $n WHERE id = $n [AND password_hash = $n] [RETURNING id]
+ *   SELECT id, password_hash FROM users WHERE id > $n AND length(password_hash) = 64 ORDER BY id LIMIT $n
  *
  * Values must be passed as '$n' parameters. Any SQL containing a quoted
  * literal is rejected, so code that builds SQL by string concatenation
@@ -51,6 +52,18 @@ export class FakeDatabase implements Database {
       return matches.slice(0, Number(limit)).map((u) => this.pick(u, cols));
     }
 
+    const scan = text.match(
+      /^SELECT (.+) FROM users WHERE id > (\$\d+) AND length\(password_hash\) = 64 ORDER BY id LIMIT (\$\d+)$/i,
+    );
+    if (scan) {
+      const [, cols, afterRaw, limitRaw] = scan;
+      return this.users
+        .filter((u) => u.id > Number(this.resolve(afterRaw, params)) && u.password_hash.length === 64)
+        .sort((a, b) => a.id - b.id)
+        .slice(0, Number(this.resolve(limitRaw, params)))
+        .map((u) => this.pick(u, cols));
+    }
+
     const insert = text.match(/^INSERT INTO users \((.+)\) VALUES \((.+)\) RETURNING (.+)$/i);
     if (insert) {
       const [, cols, values, returning] = insert;
@@ -69,18 +82,20 @@ export class FakeDatabase implements Database {
     }
 
     const update = text.match(
-      /^UPDATE users SET password_hash = (\$\d+) WHERE id = (\$\d+)(?: AND password_hash = (\$\d+))?$/i,
+      /^UPDATE users SET password_hash = (\$\d+) WHERE id = (\$\d+)(?: AND password_hash = (\$\d+))?( RETURNING id)?$/i,
     );
     if (update) {
-      const [, hashRaw, idRaw, oldRaw] = update;
+      const [, hashRaw, idRaw, oldRaw, returning] = update;
+      const changed: Row[] = [];
       const id = Number(this.resolve(idRaw, params));
       const expected = oldRaw ? this.resolve(oldRaw, params) : undefined;
       for (const u of this.users) {
         if (u.id === id && (expected === undefined || u.password_hash === expected)) {
           u.password_hash = String(this.resolve(hashRaw, params));
+          changed.push({ id: u.id });
         }
       }
-      return [];
+      return returning ? changed : [];
     }
 
     throw new Error(`FakeDatabase: unsupported query: ${sql}`);
