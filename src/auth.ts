@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes, scrypt, timingSafeEqual } from 'node:crypto';
 
 export type Row = Record<string, unknown>;
 
@@ -11,6 +11,10 @@ export interface User {
   email: string;
 }
 
+export interface Logger {
+  warn(message: string, error?: unknown): void;
+}
+
 export class AuthError extends Error {
   constructor(message: string) {
     super(message);
@@ -19,26 +23,139 @@ export class AuthError extends Error {
 }
 
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const MAX_EMAIL_LENGTH = 254;
 
-function hashPassword(password: string): string {
-  return createHash('sha256').update(password).digest('hex');
+// ---------------------------------------------------------------------------
+// Password hashing
+//
+// Stored formats in users.password_hash:
+//   scrypt$N$r$p$<salt b64>$<key b64>         current format, scrypt(password)
+//   scrypt-sha256$N$r$p$<salt b64>$<key b64>  scrypt(sha256hex(password)): a legacy
+//                                             hash wrapped in place by a migration
+//   <64 hex chars>                            legacy unsalted sha256(password)
+//
+// The two legacy formats are upgraded to the current one on the next successful login.
+// ---------------------------------------------------------------------------
+
+const SCRYPT_PARAMS = { N: 2 ** 15, r: 8, p: 1 } as const;
+const SALT_BYTES = 16;
+const KEY_BYTES = 64;
+const LEGACY_SHA256 = /^[0-9a-f]{64}$/i;
+
+interface ScryptParams {
+  N: number;
+  r: number;
+  p: number;
 }
 
+function sha256Hex(value: string): string {
+  return createHash('sha256').update(value, 'utf8').digest('hex');
+}
+
+function deriveKey(secret: string, salt: Buffer, keyLength: number, params: ScryptParams): Promise<Buffer> {
+  // scrypt needs about 128 * N * r bytes; allow twice that so Node's default limit doesn't reject it.
+  const maxmem = 256 * params.N * params.r;
+  return new Promise((resolve, reject) => {
+    scrypt(secret, salt, keyLength, { ...params, maxmem }, (err, key) => (err ? reject(err) : resolve(key)));
+  });
+}
+
+async function encodeScrypt(prefix: 'scrypt' | 'scrypt-sha256', secret: string): Promise<string> {
+  const salt = randomBytes(SALT_BYTES);
+  const key = await deriveKey(secret, salt, KEY_BYTES, SCRYPT_PARAMS);
+  const { N, r, p } = SCRYPT_PARAMS;
+  return [prefix, N, r, p, salt.toString('base64'), key.toString('base64')].join('$');
+}
+
+/** Hash a password in the current format. */
+export function hashPassword(password: string): Promise<string> {
+  return encodeScrypt('scrypt', password);
+}
+
+/**
+ * Wrap an existing unsalted sha256 hex hash in scrypt, without knowing the password.
+ * Intended for a one-off migration over the users table so legacy hashes are
+ * protected even for users who never log in again.
+ */
+export function wrapLegacyHash(legacySha256Hex: string): Promise<string> {
+  if (!LEGACY_SHA256.test(legacySha256Hex)) {
+    throw new Error('Not a legacy sha256 hex hash');
+  }
+  return encodeScrypt('scrypt-sha256', legacySha256Hex.toLowerCase());
+}
+
+function parseScrypt(stored: string): { prefix: string; params: ScryptParams; salt: Buffer; key: Buffer } | null {
+  const parts = stored.split('$');
+  if (parts.length !== 6) return null;
+  const [prefix, nRaw, rRaw, pRaw, saltB64, keyB64] = parts;
+  const N = Number(nRaw);
+  const r = Number(rRaw);
+  const p = Number(pRaw);
+  // Bounds stop a corrupt or hostile row from making us allocate huge amounts of memory.
+  const valid =
+    Number.isInteger(N) && N >= 2 ** 10 && N <= 2 ** 20 && (N & (N - 1)) === 0 &&
+    Number.isInteger(r) && r >= 1 && r <= 32 &&
+    Number.isInteger(p) && p >= 1 && p <= 16;
+  if (!valid) return null;
+  const salt = Buffer.from(saltB64, 'base64');
+  const key = Buffer.from(keyB64, 'base64');
+  if (salt.length === 0 || key.length < 16) return null;
+  return { prefix, params: { N, r, p }, salt, key };
+}
+
+/**
+ * Check a password against a stored hash in any supported format.
+ * Returns whether it matched and whether the stored hash should be replaced
+ * with one in the current format.
+ */
+export async function verifyPassword(
+  password: string,
+  stored: unknown,
+): Promise<{ ok: boolean; needsRehash: boolean }> {
+  if (typeof stored !== 'string') return { ok: false, needsRehash: false };
+
+  if (LEGACY_SHA256.test(stored)) {
+    const expected = Buffer.from(stored, 'hex');
+    const actual = createHash('sha256').update(password, 'utf8').digest();
+    return { ok: timingSafeEqual(actual, expected), needsRehash: true };
+  }
+
+  const parsed = parseScrypt(stored);
+  if (!parsed || (parsed.prefix !== 'scrypt' && parsed.prefix !== 'scrypt-sha256')) {
+    return { ok: false, needsRehash: false };
+  }
+  const secret = parsed.prefix === 'scrypt-sha256' ? sha256Hex(password) : password;
+  const actual = await deriveKey(secret, parsed.salt, parsed.key.length, parsed.params);
+  const ok = timingSafeEqual(actual, parsed.key);
+  const outdated =
+    parsed.prefix !== 'scrypt' ||
+    parsed.params.N !== SCRYPT_PARAMS.N ||
+    parsed.params.r !== SCRYPT_PARAMS.r ||
+    parsed.params.p !== SCRYPT_PARAMS.p;
+  return { ok, needsRehash: outdated };
+}
+
+// ---------------------------------------------------------------------------
+
 export class AuthService {
-  constructor(private readonly db: Database) {}
+  constructor(
+    private readonly db: Database,
+    private readonly logger: Logger = console,
+  ) {}
 
   private async findByEmail(email: string): Promise<Row | undefined> {
     const rows = await this.db.query(
-      `SELECT id, email, password_hash FROM users WHERE email = '${email}' LIMIT 1`,
+      'SELECT id, email, password_hash FROM users WHERE email = $1 LIMIT 1',
+      [email],
     );
     return rows[0];
   }
 
   async signup(email: string, password: string): Promise<User> {
-    if (!EMAIL_PATTERN.test(email)) {
+    if (typeof email !== 'string' || email.length > MAX_EMAIL_LENGTH || !EMAIL_PATTERN.test(email)) {
       throw new AuthError('Invalid email address');
     }
-    if (!password) {
+    if (typeof password !== 'string' || !password) {
       throw new AuthError('Password is required');
     }
 
@@ -49,22 +166,50 @@ export class AuthService {
 
     const rows = await this.db.query(
       'INSERT INTO users (email, password_hash) VALUES ($1, $2) RETURNING id, email',
-      [email, hashPassword(password)],
+      [email, await hashPassword(password)],
     );
 
     return { id: Number(rows[0].id), email: String(rows[0].email) };
   }
 
   async login(email: string, password: string): Promise<User> {
+    if (typeof email !== 'string' || !email || email.length > MAX_EMAIL_LENGTH) {
+      throw new AuthError('Invalid email address');
+    }
+    if (typeof password !== 'string' || !password) {
+      throw new AuthError('Password is required');
+    }
+
     const user = await this.findByEmail(email);
     if (!user) {
       throw new AuthError('No account found for this email');
     }
 
-    if (hashPassword(password) !== user.password_hash) {
+    const { ok, needsRehash } = await verifyPassword(password, user.password_hash);
+    if (!ok) {
       throw new AuthError('Incorrect password');
     }
 
+    if (needsRehash) {
+      await this.upgradeHash(user, password);
+    }
+
     return { id: Number(user.id), email: String(user.email) };
+  }
+
+  /**
+   * Replace a legacy hash with one in the current format. Failure is logged but
+   * never blocks a login that has already been verified; it is retried next login.
+   * The WHERE clause on the old hash avoids overwriting a password changed meanwhile.
+   */
+  private async upgradeHash(user: Row, password: string): Promise<void> {
+    try {
+      await this.db.query(
+        'UPDATE users SET password_hash = $1 WHERE id = $2 AND password_hash = $3',
+        [await hashPassword(password), user.id, user.password_hash],
+      );
+    } catch (err) {
+      this.logger.warn(`Password hash upgrade failed for user ${String(user.id)}`, err);
+    }
   }
 }
