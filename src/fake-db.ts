@@ -10,7 +10,7 @@ interface UserRecord {
 /**
  * Minimal in-memory stand-in for the users table. Supports the statement
  * shapes used by the auth module:
- *   SELECT <cols> FROM users WHERE email = $n [LIMIT n]
+ *   SELECT <cols> FROM users WHERE lower(email) = lower($n) ORDER BY (email = $n) DESC, id LIMIT n
  *   INSERT INTO users (<cols>) VALUES ($n, ...) RETURNING <cols>
  *   UPDATE users SET password_hash = $n WHERE id = $n [AND password_hash = $n]
  *
@@ -39,12 +39,16 @@ export class FakeDatabase implements Database {
     }
     const text = sql.trim().replace(/\s+/g, ' ');
 
-    const select = text.match(/^SELECT (.+) FROM users WHERE email = (\$\d+)(?: LIMIT (\d+))?$/i);
+    const select = text.match(
+      /^SELECT (.+) FROM users WHERE lower\(email\) = lower\((\$\d+)\) ORDER BY \(email = \2\) DESC, id LIMIT (\d+)$/i,
+    );
     if (select) {
       const [, cols, raw, limit] = select;
-      const email = this.resolve(raw, params);
-      const matches = this.users.filter((u) => u.email === email);
-      return matches.slice(0, limit ? Number(limit) : undefined).map((u) => this.pick(u, cols));
+      const email = String(this.resolve(raw, params));
+      const matches = this.users
+        .filter((u) => u.email.toLowerCase() === email.toLowerCase())
+        .sort((a, b) => Number(b.email === email) - Number(a.email === email) || a.id - b.id);
+      return matches.slice(0, Number(limit)).map((u) => this.pick(u, cols));
     }
 
     const insert = text.match(/^INSERT INTO users \((.+)\) VALUES \((.+)\) RETURNING (.+)$/i);

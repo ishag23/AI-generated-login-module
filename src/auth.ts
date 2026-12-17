@@ -143,58 +143,62 @@ export class AuthService {
     private readonly logger: Logger = console,
   ) {}
 
-  private async findByEmail(email: string): Promise<Row | undefined> {
-    const rows = await this.db.query(
-      'SELECT id, email, password_hash FROM users WHERE email = $1 LIMIT 1',
+  /**
+   * Case-insensitive lookup. Existing data may already hold case-variants of one
+   * address, so this returns every candidate: the exact match first, then oldest.
+   */
+  private findByEmail(email: string): Promise<Row[]> {
+    return this.db.query(
+      'SELECT id, email, password_hash FROM users WHERE lower(email) = lower($1) ORDER BY (email = $1) DESC, id LIMIT 5',
       [email],
     );
-    return rows[0];
   }
 
   async signup(email: string, password: string): Promise<User> {
-    if (typeof email !== 'string' || email.length > MAX_EMAIL_LENGTH || !EMAIL_PATTERN.test(email)) {
+    const address = typeof email === 'string' ? email.trim().toLowerCase() : '';
+    if (address.length > MAX_EMAIL_LENGTH || !EMAIL_PATTERN.test(address)) {
       throw new AuthError('Invalid email address');
     }
     if (typeof password !== 'string' || !password) {
       throw new AuthError('Password is required');
     }
 
-    const existing = await this.findByEmail(email);
-    if (existing) {
+    const existing = await this.findByEmail(address);
+    if (existing.length > 0) {
       throw new AuthError('An account with this email already exists');
     }
 
     const rows = await this.db.query(
       'INSERT INTO users (email, password_hash) VALUES ($1, $2) RETURNING id, email',
-      [email, await hashPassword(password)],
+      [address, await hashPassword(password)],
     );
 
     return { id: Number(rows[0].id), email: String(rows[0].email) };
   }
 
   async login(email: string, password: string): Promise<User> {
-    if (typeof email !== 'string' || !email || email.length > MAX_EMAIL_LENGTH) {
+    const address = typeof email === 'string' ? email.trim() : '';
+    if (!address || address.length > MAX_EMAIL_LENGTH) {
       throw new AuthError('Invalid email address');
     }
     if (typeof password !== 'string' || !password) {
       throw new AuthError('Password is required');
     }
 
-    const user = await this.findByEmail(email);
-    if (!user) {
+    const candidates = await this.findByEmail(address);
+    if (candidates.length === 0) {
       throw new AuthError('No account found for this email');
     }
 
-    const { ok, needsRehash } = await verifyPassword(password, user.password_hash);
-    if (!ok) {
-      throw new AuthError('Incorrect password');
+    for (const user of candidates) {
+      const { ok, needsRehash } = await verifyPassword(password, user.password_hash);
+      if (!ok) continue;
+      if (needsRehash) {
+        await this.upgradeHash(user, password);
+      }
+      return { id: Number(user.id), email: String(user.email) };
     }
-
-    if (needsRehash) {
-      await this.upgradeHash(user, password);
-    }
-
-    return { id: Number(user.id), email: String(user.email) };
+    throw new AuthError('Incorrect password');
   }
 
   /**
