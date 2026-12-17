@@ -24,6 +24,9 @@ export class AuthError extends Error {
 
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const MAX_EMAIL_LENGTH = 254;
+// The minimum applies to new passwords only, so existing users are not locked out.
+const MIN_PASSWORD_LENGTH = 8;
+const MAX_PASSWORD_LENGTH = 1024;
 
 // ---------------------------------------------------------------------------
 // Password hashing
@@ -182,6 +185,9 @@ export class AuthService {
     if (typeof password !== 'string' || !password) {
       throw new AuthError('Password is required');
     }
+    if (password.length < MIN_PASSWORD_LENGTH || password.length > MAX_PASSWORD_LENGTH) {
+      throw new AuthError(`Password must be between ${MIN_PASSWORD_LENGTH} and ${MAX_PASSWORD_LENGTH} characters`);
+    }
 
     const existing = await this.findByEmail(address);
     if (existing.length > 0) {
@@ -214,6 +220,9 @@ export class AuthService {
     }
     if (typeof password !== 'string' || !password) {
       throw new AuthError('Password is required');
+    }
+    if (password.length > MAX_PASSWORD_LENGTH) {
+      throw new AuthError(BAD_CREDENTIALS);
     }
 
     const candidates = await this.findByEmail(address);
