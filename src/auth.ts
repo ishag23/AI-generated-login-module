@@ -36,6 +36,13 @@ const MAX_EMAIL_LENGTH = 254;
 // The minimum applies to new passwords only, so existing users are not locked out.
 const MIN_PASSWORD_LENGTH = 8;
 const MAX_PASSWORD_LENGTH = 1024;
+// A floor, not a full breached-password check.
+const COMMON_PASSWORDS = new Set([
+  'password', 'password1', 'password123', 'passw0rd', '12345678', '123456789', '1234567890', '11111111',
+  '00000000', 'qwertyuiop', 'qwerty123', '1q2w3e4r', 'iloveyou', 'sunshine', 'princess', 'football',
+  'baseball', 'welcome1', 'abc12345', 'letmein123', 'trustno1', 'superman', 'starwars', 'computer',
+  'whatever', 'admin123',
+]);
 
 // ---------------------------------------------------------------------------
 // Password hashing
@@ -53,6 +60,10 @@ const SCRYPT_PARAMS = { N: 2 ** 15, r: 8, p: 1 } as const;
 const SALT_BYTES = 16;
 const KEY_BYTES = 64;
 const LEGACY_SHA256 = /^[0-9a-f]{64}$/i;
+// Ceilings for settings read from the database, so a corrupt or hostile row cannot exhaust the server.
+const MAX_SCRYPT_MEMORY = 128 * 1024 * 1024;
+const MAX_SCRYPT_P = 4;
+const MAX_KEY_BYTES = 128;
 const DUMMY_SALT = randomBytes(SALT_BYTES);
 // One message for "no such account" and "wrong password".
 const BAD_CREDENTIALS = 'Invalid email or password';
@@ -92,9 +103,14 @@ async function encodeScrypt(prefix: 'scrypt' | 'scrypt-sha256', secret: string):
   return [prefix, N, r, p, salt.toString('base64'), key.toString('base64')].join('$');
 }
 
+/** The same characters can be typed as different byte sequences on different devices. */
+function normalisePassword(password: string): string {
+  return password.normalize('NFKC');
+}
+
 /** Hash a password in the current format. */
 export function hashPassword(password: string): Promise<string> {
-  return encodeScrypt('scrypt', password);
+  return encodeScrypt('scrypt', normalisePassword(password));
 }
 
 /**
@@ -116,15 +132,15 @@ function parseScrypt(stored: string): { prefix: string; params: ScryptParams; sa
   const N = Number(nRaw);
   const r = Number(rRaw);
   const p = Number(pRaw);
-  // Bounds stop a corrupt or hostile row from making us allocate huge amounts of memory.
   const valid =
     Number.isInteger(N) && N >= 2 ** 10 && N <= 2 ** 20 && (N & (N - 1)) === 0 &&
     Number.isInteger(r) && r >= 1 && r <= 32 &&
-    Number.isInteger(p) && p >= 1 && p <= 16;
+    Number.isInteger(p) && p >= 1 && p <= MAX_SCRYPT_P &&
+    128 * N * r <= MAX_SCRYPT_MEMORY;
   if (!valid) return null;
   const salt = Buffer.from(saltB64, 'base64');
   const key = Buffer.from(keyB64, 'base64');
-  if (salt.length === 0 || key.length < 16) return null;
+  if (salt.length === 0 || key.length < 16 || key.length > MAX_KEY_BYTES) return null;
   return { prefix, params: { N, r, p }, salt, key };
 }
 
@@ -156,7 +172,8 @@ export async function verifyPassword(
     await spendHashTime(password);
     return { ok: false, needsRehash: false };
   }
-  const secret = parsed.prefix === 'scrypt-sha256' ? sha256Hex(password) : password;
+  // Wrapped legacy hashes were made from the raw bytes, so they must not be normalised.
+  const secret = parsed.prefix === 'scrypt-sha256' ? sha256Hex(password) : normalisePassword(password);
   const actual = await deriveKey(secret, parsed.salt, parsed.key.length, parsed.params);
   const ok = timingSafeEqual(actual, parsed.key);
   const outdated =
@@ -199,6 +216,11 @@ export class AuthService {
     }
     if (password.length < MIN_PASSWORD_LENGTH || password.length > MAX_PASSWORD_LENGTH) {
       throw new AuthError(`Password must be between ${MIN_PASSWORD_LENGTH} and ${MAX_PASSWORD_LENGTH} characters`);
+    }
+
+    const lowered = password.toLowerCase();
+    if (COMMON_PASSWORDS.has(lowered) || lowered === address) {
+      throw new AuthError('This password is too common or easy to guess');
     }
 
     const existing = await this.findByEmail(address);
