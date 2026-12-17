@@ -1,4 +1,4 @@
--- PostgreSQL. NOT RUN anywhere. Apply by hand, one step at a time, on a copy first.
+-- PostgreSQL. Not run on any real environment. Apply by hand, one step at a time, on a copy first.
 -- CREATE INDEX CONCURRENTLY cannot run inside a transaction block.
 
 -- Step 1 (before deploy): new hashes are about 130 characters. Check the column type

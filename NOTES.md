@@ -104,8 +104,14 @@
 ### Tests
 59 in total (7 original): injection and hashing in `src/auth.test.ts`, plus
 `src/email-case.test.ts`, `src/enumeration.test.ts` and `src/signup-rules.test.ts`. The new tests
-for each fix were run and seen to fail before the fix was applied. All run against the in-memory
-fake: **nothing has been run against a real PostgreSQL**, including the migration.
+for each fix were run and seen to fail before the fix was applied. The automated tests use the
+in-memory fake.
+
+I also ran the migration and the auth code once, by hand, against a temporary local PostgreSQL 17
+with an **assumed** schema and the fixture rows: the migration applied, legacy login and upgrade
+worked (the new hash is 130 characters), the injection payload was rejected, a concurrent signup
+hit the unique index and returned the duplicate-account error, and the lookup used the index.
+This used `psql` as the client, not your production driver or schema.
 
 ## Must verify before deploying (assumptions)
 - **Apply `migrations/001_auth_hardening.sql`.** Steps 1 and 2 before deploy, 3 and 4 after
