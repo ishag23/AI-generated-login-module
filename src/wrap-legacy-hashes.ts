@@ -3,7 +3,7 @@ import { type Database, isLegacyHash, wrapLegacyHash } from './auth';
 /**
  * One-off job: protect every remaining unsalted sha256 hash without knowing any
  * password. Safe to run while the application is live, and to run again if it
- * stops part-way. Expect roughly an hour for 40,000 rows.
+ * stops part-way. About 30 minutes for 40,000 rows at ~45 ms per hash.
  *
  * Call it from a script that supplies your production Database, after the code
  * that understands `scrypt-sha256$` hashes is deployed.

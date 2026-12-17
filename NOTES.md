@@ -1,133 +1,91 @@
 # Notes: production review of the auth module
 
+This module does **authentication** only (signup, login, password storage). It has no
+authorization, sessions or tokens, so those are not covered by this review.
+
 ## Problems found, by severity
 
-### Critical (block the release)
+Line references are to the code as received (the first commit).
 
-1. **SQL injection in `findByEmail`** (`src/auth.ts`, original line 32). The email was
-   interpolated into the SQL string, and `login()` did no validation at all. A payload such as
-   `x' UNION SELECT 1, 'x', '<sha256 of "pw">' --` with password `pw` returns a row whose hash the
-   attacker chose, so they log in as user 1. Against the real database it also allows reading or
-   modifying the whole `users` table. Signup was exposed too, because the email regex allows `'`.
-   **Fixed.**
-2. **Unsalted, fast SHA-256 password hashing.** GPUs try billions of SHA-256 guesses a second, and
-   identical passwords produce identical hashes. If the table leaks, most of the ~40,000 passwords
-   can be cracked. All existing rows use this format, so a naive switch would lock every user out.
-   **Fixed, keeping existing users working (see below).**
+| # | Severity | Problem | Status |
+|---|----------|---------|--------|
+| 1 | Critical | SQL injection in the email lookup (`auth.ts:32`) | Fixed |
+| 2 | Critical | Passwords stored as unsalted SHA-256 (`auth.ts:23`) | Fixed; run the wrap job |
+| 3 | High | Case-sensitive email lookup on mixed-case data | Fixed |
+| 4 | High | Login reveals which emails have accounts | Fixed for login; **signup still does** |
+| 5 | Medium | Hash comparison not constant-time | Fixed |
+| 6 | Medium | Two simultaneous signups can both succeed | Fixed; needs the unique index |
+| 7 | Medium | No password rules | Fixed |
+| 8 | Medium | Missing or non-string input crashed with `TypeError` | Fixed |
+| 9 | Low | No limit on login attempts | Fixed per email; **per-IP limit still needed** |
+| 10 | Low | No email length limit; passwords not Unicode-normalised | Fixed |
+| 11 | Low | Fake database accepted injectable SQL, so tests hid #1 | Fixed |
+| 12 | Low | README asks for Node 22.12+, machine default was 20 | `.nvmrc` added; tests pass on 20 and 22 |
 
-### High
-
-3. **Case-sensitive email lookup on mixed-case data.** The fixtures include
-   `Marta.Lopez@Example.com` and `OLGA.IVANOVA@EXAMPLE.COM`. Typing a different case gives
-   "No account found", and signup allows a case-variant duplicate account. Fix: look up with
-   `lower(email) = lower($1)` (plus a functional index on `lower(email)` for 40k rows), and
-   normalise new emails. **Fixed.**
-4. **Account enumeration.** "No account found" and "Incorrect password" are distinguishable, and
-   login is faster when the user does not exist, because no hash is computed. Now that hashing is
-   deliberately slow, that timing gap is large. Fix: one generic error plus a dummy hash
-   verification when the user is missing. **Fixed for login** (see the signup caveat below).
-
-### Medium
-
-5. **Non-constant-time hash comparison** (`!==`). *Fixed as part of #2* (`timingSafeEqual`).
-6. **Signup check-then-insert race.** Concurrent signups can both pass the existence check. This
-   needs a unique constraint on email, with the unique violation (23505) mapped to `AuthError`. I
-   can't see the schema. **Fixed in code; needs the unique index in `migrations/`.**
-7. **No password policy.** A 1-character password is accepted and there is no maximum length.
-   **Fixed.**
-8. **Non-string input crashed with a `TypeError`** instead of an `AuthError` (e.g. `password`
-   missing from a JSON body). *Fixed as part of #1* (input type and length checks).
-
-### Low / notes
-
-9. No rate limiting or lockout on login, so brute force is possible. This belongs in the HTTP
-   layer, but it must exist before this goes live.
-10. No maximum email length (254) was enforced (*fixed*). Passwords are not Unicode-normalised.
-11. The tests and the fake DB hid #1: the fake DB accepted inline quoted literals, so injectable
-    SQL passed every test. *Fixed*: the fake DB now rejects any quoted literal.
+### Why the critical ones matter
+1. The email was pasted into the SQL string and `login()` did not validate it. An email such as
+   `x' UNION SELECT 1, 'x', '<sha256 of "pw">' --` with password `pw` returned a row with a hash
+   the attacker chose, logging them in as user 1. It also allowed reading or changing the table.
+2. SHA-256 is very fast to guess and had no salt. A leaked table would give up most passwords. All
+   ~40,000 existing rows use it, so simply switching would have locked everyone out.
 
 ## What I changed
+- **Injection:** parameterised query; input type and length checks. The fake database now rejects
+  any SQL containing a quoted value.
+- **Hashing:** salted scrypt (N=2^15, r=8, p=1), stored with its settings. Old SHA-256 hashes still
+  work and are upgraded on the next login. `wrapLegacyHashes()` protects the rest without needing
+  anyone's password. Settings read from the database are limited (128 MiB, p ≤ 4).
+- **Email case:** `lower(email)` lookup; new emails trimmed and lowercased. Case-variant duplicates
+  already in the table each still reach their own account (up to 5 per address).
+- **Enumeration:** one message, "Invalid email or password", and the same hashing work whether or
+  not the account exists.
+- **Signup race:** unique violation is reported as "account already exists".
+- **Passwords:** 8 to 1024 characters for new ones, a short list of common passwords refused, the
+  email refused as a password, Unicode normalised (NFKC). Existing passwords are not affected by
+  the minimum or the list.
+- **Attempt limit:** 10 per email per 15 minutes, then `TooManyAttemptsError`.
 
-### #1 SQL injection
-- `findByEmail` uses a parameterised query: `WHERE email = $1`.
-- `login()` and `signup()` reject non-string or over-long (>254) emails and non-string or empty
-  passwords with `AuthError`, before touching the DB. This is defence in depth; the parameter is
-  the real fix.
-- `FakeDatabase` throws on any SQL containing a quote, so string-built SQL fails the test suite
-  from now on.
+## Behaviour changes that callers must know about
+- Old messages "No account found…" and "Incorrect password" are gone.
+- `login()` can now throw `TooManyAttemptsError` (a subclass of `AuthError`): answer HTTP 429.
+- New emails are stored in lowercase.
+- Signup refuses weak passwords it used to accept.
 
-### #2 Password hashing
-- New hashes use **scrypt** (built into Node, no native dependency, async so it does not block the
-  event loop). Settings: N=2^15, r=8, p=1, a random 16-byte salt, and a 64-byte key. They are
-  stored as `scrypt$N$r$p$<salt>$<key>`, so the settings can be raised later.
-- `verifyPassword` understands three formats:
-  - `scrypt$…`: current.
-  - `<64 hex>`: legacy unsalted SHA-256. Compared in constant time.
-  - `scrypt-sha256$…`: a legacy hash wrapped in scrypt by a migration (see below).
-- **Upgrade on login:** when a legacy or outdated hash verifies, it is re-hashed with scrypt via
-  `UPDATE users SET password_hash = $1 WHERE id = $2 AND password_hash = $3`. The old-hash
-  condition avoids overwriting a password changed concurrently. If the update fails, the error is
-  logged and the login still succeeds; it is retried on the next login.
-- `wrapLegacyHash(hex)` lets a one-off migration protect **all** legacy rows now, without
-  knowing passwords: `password_hash = scrypt(existing_sha256_hex)`. Without it, users who never
-  log in again keep a crackable hash forever.
-- Unknown, null or corrupt stored hashes are rejected as "Incorrect password" instead of throwing.
-  The scrypt settings parsed from the DB are bounds-checked, so a bad row can't trigger a huge
-  memory allocation.
+## Still open
+- **Signup enumeration.** "An account with this email already exists" reveals registered
+  addresses. Fixing it needs an email verification flow that sends mail and changes what signup
+  returns. That is a product decision, so I did not invent one.
+- **Email verification, password reset, two-factor login:** none exist.
+- **Per-IP rate limiting** in the HTTP layer. The per-email limit does not stop one password being
+  tried against many accounts, or a flood of signups.
+- **The attempt limit is in memory.** It is per process and resets on restart. With several
+  servers, implement `LoginThrottle` over a shared store. Create one `AuthService` per process,
+  not one per request. It also lets an attacker lock a known email out for 15 minutes.
+- **The common-password list is very short.** A breached-password check would be better.
 
-### #3 Email case
-- Lookup is `WHERE lower(email) = lower($1)`; new signups are stored trimmed and lowercased.
-  Existing rows are not rewritten.
-- The old code allowed case-variant duplicates, so there may be some already. Login checks the
-  password against up to 5 of them (exact match first, then oldest), so each owner still reaches
-  their own account.
+## Deploy checklist
+1. Back up the `users` table.
+2. Run steps 1 and 2 of `migrations/001_auth_hardening.sql` (column width, `lower(email)` index).
+   New hashes are 130 characters, so a `VARCHAR(64)` column would break signup.
+3. Confirm production really stores lowercase hex `sha256(password)`, no salt or pepper. The
+   fixtures match that shape, but I could not confirm it.
+4. Deploy the code. Allow ~45 ms of CPU (measured on my laptop) and 32 MiB of memory per hash.
+5. Run `wrapLegacyHashes()` from a script with your database client (about 30 minutes).
+6. Review duplicate emails, then run steps 3 and 4 of the migration.
 
-### #4 Account enumeration
-- One message, "Invalid email or password", for an unknown email and a wrong password. **Any
-  client that matched on the old messages must be updated.**
-- Every failed login does one scrypt's worth of work, including for a missing account or a legacy
-  or unreadable hash, so timing does not give it away.
-- **Still open:** `signup()` says "An account with this email already exists". Hiding that needs an
-  email verification flow, which changes how signup behaves, so it is a product decision.
-- Addresses with case-variant duplicates do more than one scrypt. This goes away once they are merged.
+**Rollback:** the old code cannot read the new hashes. Once users are upgraded or the job has run,
+rolling back would lock them out, so keep `verifyPassword` in any rollback build.
 
-### #6 Signup race
-- A unique violation (23505) on insert becomes the usual duplicate-account `AuthError`, after
-  confirming the email is the thing that exists. Other errors pass through unchanged.
-- The code alone does not close the race: step 4 of the migration does.
+## Verification
+- 79 tests (7 original), passing on Node 20.16 and 22.22; typecheck clean.
+- The injection and hashing tests were run against the original code: 33 of 35 failed there.
+  Tests for email case, enumeration, the signup race, password rules and password hardening were
+  also seen to fail before their fixes. The attempt limit and wrap job are new features.
+- Run by hand against a temporary local PostgreSQL 17 with an **assumed** schema: migration,
+  legacy upgrade, injection attempt, concurrent signup, index use, wrap job and attempt limit.
+  The client was `psql`, not your production driver.
 
-### #7 Password rules
-- New passwords must be 8 to 1024 characters. Login enforces only the maximum, so existing short
-  passwords still work. A user whose existing password is over 1024 characters could not log in.
-- There is no blocklist of common passwords (`password123` is accepted). Worth adding.
-
-### Tests
-59 in total (7 original): injection and hashing in `src/auth.test.ts`, plus
-`src/email-case.test.ts`, `src/enumeration.test.ts` and `src/signup-rules.test.ts`. The new tests
-for each fix were run and seen to fail before the fix was applied. The automated tests use the
-in-memory fake.
-
-I also ran the migration and the auth code once, by hand, against a temporary local PostgreSQL 17
-with an **assumed** schema and the fixture rows: the migration applied, legacy login and upgrade
-worked (the new hash is 130 characters), the injection payload was rejected, a concurrent signup
-hit the unique index and returned the duplicate-account error, and the lookup used the index.
-This used `psql` as the client, not your production driver or schema.
-
-## Must verify before deploying (assumptions)
-- **Apply `migrations/001_auth_hardening.sql`.** Steps 1 and 2 before deploy, 3 and 4 after
-  reviewing duplicates.
-- **`password_hash` column width.** New hashes are ~130 characters. If the column is `CHAR(64)` or
-  `VARCHAR(64)`, it must be widened first or every signup fails.
-- **Legacy format.** I assumed the current production code stores lowercase hex
-  `sha256(password)` with no salt or pepper. The fixtures match that shape, but I could not
-  confirm it.
-- **Rollback.** Once rows are upgraded to `scrypt$…`, the old production code can't verify them.
-  Rolling back after deploy would lock those users out, so a rollback plan needs this module, or
-  at least its verify function, kept.
-- **Load.** scrypt at these settings costs ~50–100 ms of CPU and 32 MiB of memory per login or
-  signup. Size the servers accordingly, and add rate limiting (#9).
-
-## Recommended hash migration (not run)
-A one-off job that, for each row whose `password_hash` matches `^[0-9a-f]{64}$`, sets it to
-`wrapLegacyHash(password_hash)`. It is idempotent, safe to run while the new code is live, and
-removes the crackable hashes immediately.
+## Mistakes I caught in my own fixes
+A second pass found that the first limits on stored scrypt settings still allowed a row to demand
+gigabytes of memory, and that the job to wrap old hashes had been promised but not written. Both
+are fixed.
