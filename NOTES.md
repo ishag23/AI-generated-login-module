@@ -21,20 +21,20 @@
    `Marta.Lopez@Example.com` and `OLGA.IVANOVA@EXAMPLE.COM`. Typing a different case gives
    "No account found", and signup allows a case-variant duplicate account. Fix: look up with
    `lower(email) = lower($1)` (plus a functional index on `lower(email)` for 40k rows), and
-   normalise new emails. *Not fixed yet.*
+   normalise new emails. **Fixed.**
 4. **Account enumeration.** "No account found" and "Incorrect password" are distinguishable, and
    login is faster when the user does not exist, because no hash is computed. Now that hashing is
    deliberately slow, that timing gap is large. Fix: one generic error plus a dummy hash
-   verification when the user is missing. *Not fixed yet.*
+   verification when the user is missing. **Fixed for login** (see the signup caveat below).
 
 ### Medium
 
 5. **Non-constant-time hash comparison** (`!==`). *Fixed as part of #2* (`timingSafeEqual`).
 6. **Signup check-then-insert race.** Concurrent signups can both pass the existence check. This
    needs a unique constraint on email, with the unique violation (23505) mapped to `AuthError`. I
-   can't see the schema. *Not fixed.*
+   can't see the schema. **Fixed in code; needs the unique index in `migrations/`.**
 7. **No password policy.** A 1-character password is accepted and there is no maximum length.
-   *Not fixed.*
+   **Fixed.**
 8. **Non-string input crashed with a `TypeError`** instead of an `AuthError` (e.g. `password`
    missing from a JSON body). *Fixed as part of #1* (input type and length checks).
 
@@ -75,19 +75,41 @@
   The scrypt settings parsed from the DB are bounds-checked, so a bad row can't trigger a huge
   memory allocation.
 
-### Tests added (`src/auth.test.ts`, 28 new, 35 total)
-- Injection: the UNION payload cannot log in, classic payloads are treated as data, the email is
-  always passed as a parameter, an email containing `'` is stored as typed, the fake DB rejects
-  literals, and malformed input gives `AuthError` without a DB call.
-- Hashing: the scrypt format is used and salts differ, wrong passwords are rejected, legacy
-  SHA-256 users (including the anonymised fixture rows) can log in and are upgraded exactly once,
-  wrong passwords leave legacy hashes untouched, the stored hash itself is not accepted as a
-  password, a failed upgrade still logs in, a concurrently changed hash is not overwritten,
-  wrapped hashes work and are upgraded, and unusable stored hashes are rejected cleanly.
-- I checked the tests against the original `auth.ts`: 33 of 35 fail there and all 35 pass on the
-  fix.
+### #3 Email case
+- Lookup is `WHERE lower(email) = lower($1)`; new signups are stored trimmed and lowercased.
+  Existing rows are not rewritten.
+- The old code allowed case-variant duplicates, so there may be some already. Login checks the
+  password against up to 5 of them (exact match first, then oldest), so each owner still reaches
+  their own account.
+
+### #4 Account enumeration
+- One message, "Invalid email or password", for an unknown email and a wrong password. **Any
+  client that matched on the old messages must be updated.**
+- Every failed login does one scrypt's worth of work, including for a missing account or a legacy
+  or unreadable hash, so timing does not give it away.
+- **Still open:** `signup()` says "An account with this email already exists". Hiding that needs an
+  email verification flow, which changes how signup behaves, so it is a product decision.
+- Addresses with case-variant duplicates do more than one scrypt. This goes away once they are merged.
+
+### #6 Signup race
+- A unique violation (23505) on insert becomes the usual duplicate-account `AuthError`, after
+  confirming the email is the thing that exists. Other errors pass through unchanged.
+- The code alone does not close the race: step 4 of the migration does.
+
+### #7 Password rules
+- New passwords must be 8 to 1024 characters. Login enforces only the maximum, so existing short
+  passwords still work. A user whose existing password is over 1024 characters could not log in.
+- There is no blocklist of common passwords (`password123` is accepted). Worth adding.
+
+### Tests
+59 in total (7 original): injection and hashing in `src/auth.test.ts`, plus
+`src/email-case.test.ts`, `src/enumeration.test.ts` and `src/signup-rules.test.ts`. The new tests
+for each fix were run and seen to fail before the fix was applied. All run against the in-memory
+fake: **nothing has been run against a real PostgreSQL**, including the migration.
 
 ## Must verify before deploying (assumptions)
+- **Apply `migrations/001_auth_hardening.sql`.** Steps 1 and 2 before deploy, 3 and 4 after
+  reviewing duplicates.
 - **`password_hash` column width.** New hashes are ~130 characters. If the column is `CHAR(64)` or
   `VARCHAR(64)`, it must be widened first or every signup fails.
 - **Legacy format.** I assumed the current production code stores lowercase hex
@@ -99,7 +121,7 @@
 - **Load.** scrypt at these settings costs ~50–100 ms of CPU and 32 MiB of memory per login or
   signup. Size the servers accordingly, and add rate limiting (#9).
 
-## Recommended migration (not run)
+## Recommended hash migration (not run)
 A one-off job that, for each row whose `password_hash` matches `^[0-9a-f]{64}$`, sets it to
 `wrapLegacyHash(password_hash)`. It is idempotent, safe to run while the new code is live, and
 removes the crackable hashes immediately.
