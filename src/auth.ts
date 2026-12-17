@@ -51,6 +51,11 @@ interface ScryptParams {
   p: number;
 }
 
+/** Postgres SQLSTATE for a violated unique constraint. */
+function isUniqueViolation(error: unknown): boolean {
+  return typeof error === 'object' && error !== null && (error as { code?: unknown }).code === '23505';
+}
+
 function sha256Hex(value: string): string {
   return createHash('sha256').update(value, 'utf8').digest('hex');
 }
@@ -183,10 +188,21 @@ export class AuthService {
       throw new AuthError('An account with this email already exists');
     }
 
-    const rows = await this.db.query(
-      'INSERT INTO users (email, password_hash) VALUES ($1, $2) RETURNING id, email',
-      [address, await hashPassword(password)],
-    );
+    const passwordHash = await hashPassword(password);
+    let rows: Row[];
+    try {
+      rows = await this.db.query(
+        'INSERT INTO users (email, password_hash) VALUES ($1, $2) RETURNING id, email',
+        [address, passwordHash],
+      );
+    } catch (err) {
+      // Another signup for this address may have won since the check above.
+      // Needs the unique index in migrations/ to be applied.
+      if (isUniqueViolation(err) && (await this.findByEmail(address)).length > 0) {
+        throw new AuthError('An account with this email already exists');
+      }
+      throw err;
+    }
 
     return { id: Number(rows[0].id), email: String(rows[0].email) };
   }

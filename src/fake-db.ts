@@ -60,6 +60,10 @@ export class FakeDatabase implements Database {
       names.forEach((name, i) => {
         record[name] = this.resolve(raws[i], params);
       });
+      // Mirrors the unique index on lower(email).
+      if (this.users.some((u) => u.email.toLowerCase() === record.email.toLowerCase())) {
+        throw Object.assign(new Error('duplicate key value violates unique constraint'), { code: '23505' });
+      }
       this.users.push(record);
       return [this.pick(record, returning)];
     }
